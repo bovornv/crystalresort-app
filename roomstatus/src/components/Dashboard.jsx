@@ -646,11 +646,40 @@ const Dashboard = () => {
     }));
   };
 
-  // Helper function to update a single room in Supabase
-  const updateSingleRoomInSupabase = async (room) => {
+  // Read the current rooms from Supabase. Bulk tools start from this, not from the
+  // rooms on screen, which may not know that a maid just closed or reopened a room.
+  const fetchLatestRooms = async () => {
+    const { data: rows, error } = await supabase
+      .from('roomstatus_rooms')
+      .select('*')
+      .order('room_number', { ascending: true });
+
+    if (error) throw error;
+    if (!rows || rows.length === 0) throw new Error("ไม่พบข้อมูลห้อง");
+    return migrateMovedOutToCheckedOut(rowsToRooms(rows));
+  };
+
+  // Helper function to update a single room in Supabase.
+  // expectClosed (true/false): save only if the room is still closed / still not closed
+  // in the database. Returns false if it was not saved for that reason.
+  const updateSingleRoomInSupabase = async (room, expectClosed) => {
     try {
       const migratedRoom = migrateMovedOutToCheckedOut([room])[0];
       const row = roomsToRows([migratedRoom])[0];
+
+      if (expectClosed !== undefined) {
+        const query = supabase
+          .from('roomstatus_rooms')
+          .update(row)
+          .eq('room_number', row.room_number);
+        const { data, error } = await (expectClosed
+          ? query.eq('status', 'closed')
+          : query.neq('status', 'closed')
+        ).select('room_number');
+
+        if (error) throw error;
+        return data.length > 0;
+      }
       
       const { error } = await supabase
         .from('roomstatus_rooms')
@@ -671,6 +700,7 @@ const Dashboard = () => {
         });
       
       if (error) throw error;
+      return true;
     } catch (error) {
       console.error("Error updating single room in Supabase:", error);
       throw error;
@@ -678,18 +708,18 @@ const Dashboard = () => {
   };
 
   // Helper function to immediately update Supabase (for real-time sync)
-  // Used for bulk updates (e.g., PDF upload, initial sync)
+  // Used for bulk updates (e.g., PDF upload, ลบข้อมูล)
+  // Never writes a closed room (ปิดห้อง): only the room's own buttons reopen it.
   const updateSupabaseImmediately = async (updatedRooms) => {
     try {
       const migratedRooms = migrateMovedOutToCheckedOut(updatedRooms);
-      const rows = roomsToRows(migratedRooms);
+      const rows = roomsToRows(migratedRooms).filter(row => row.status !== "closed");
       
-      // Update each room row in Supabase (upsert by room_number)
+      // Update each room row in Supabase, unless it is closed there
       const updatePromises = rows.map(row => {
         return supabase
           .from('roomstatus_rooms')
-          .upsert({
-            room_number: row.room_number,
+          .update({
             type: row.type,
             floor: row.floor,
             status: row.status,
@@ -700,9 +730,9 @@ const Dashboard = () => {
             vacant_since: row.vacant_since,
             was_purple_before_cleaned: row.was_purple_before_cleaned,
             updated_at: row.updated_at
-          }, {
-            onConflict: 'room_number'
-          });
+          })
+          .eq('room_number', row.room_number)
+          .neq('status', 'closed');
       });
       
       await Promise.all(updatePromises);
@@ -724,10 +754,16 @@ const Dashboard = () => {
 
 
   // Wrapper function for RoomCard to update a single room immediately (for real-time sync)
-  const updateRoomImmediately = async (roomNumber, roomUpdates) => {
+  // Options (used for maids):
+  // - expectClosed: see updateSingleRoomInSupabase
+  // - revertOnError: put the previous status back on screen if saving fails
+  // Returns "saved", "conflict" (closed/reopened by someone else meanwhile) or "error".
+  const updateRoomImmediately = async (roomNumber, roomUpdates, { expectClosed, revertOnError = false } = {}) => {
+    let previousRoom = null;
     // Use functional update to ensure we have the latest state
     const updatedRooms = await new Promise((resolve) => {
       setRooms(prevRooms => {
+        previousRoom = prevRooms.find(r => String(r.number) === String(roomNumber));
         const updated = prevRooms.map(r => {
           if (String(r.number) === String(roomNumber)) {
             const roomUpdate = { ...r, ...roomUpdates };
@@ -756,17 +792,36 @@ const Dashboard = () => {
       });
     });
     
+    const changedRoom = updatedRooms.find(r => String(r.number) === String(roomNumber));
+    const restorePreviousRoom = () => {
+      setRooms(prevRooms => prevRooms.map(r =>
+        // Leave the room alone if a newer status has already arrived
+        String(r.number) === String(roomNumber) && r.status === changedRoom.status ? previousRoom : r
+      ));
+    };
+
     // Update Supabase immediately for real-time sync (only the changed room)
     // Wait for Supabase write to complete to ensure sync happens
     try {
-      const changedRoom = updatedRooms.find(r => String(r.number) === String(roomNumber));
       if (changedRoom) {
-        await updateSingleRoomInSupabase(changedRoom);
+        const saved = await updateSingleRoomInSupabase(changedRoom, expectClosed);
+        if (!saved) {
+          restorePreviousRoom();
+          try {
+            setRooms(await fetchLatestRooms());
+          } catch (err) {
+            console.error("Error reloading rooms from Supabase:", err);
+          }
+          return "conflict";
+        }
         console.log(`✅ Room ${roomNumber} updated and synced to Supabase`);
       }
+      return "saved";
     } catch (err) {
       console.error("Error updating room in Supabase:", err);
-      // Still update local state even if Supabase fails
+      // Still update local state even if Supabase fails, unless the caller asked to revert
+      if (revertOnError) restorePreviousRoom();
+      return "error";
     }
   };
 
@@ -971,21 +1026,10 @@ const Dashboard = () => {
           console.error("   1. Supabase table 'roomstatus_rooms' exists")
           console.error("   2. Environment variables are set correctly")
           console.error("   3. Row Level Security policies allow access")
-          // On error during initial load, use defaultRooms as fallback
+          // On error during initial load, show defaultRooms as fallback.
+          // Never save them: that would overwrite every room's real status.
           const migratedRooms = migrateMovedOutToCheckedOut(defaultRooms);
           setRooms(migratedRooms);
-          // Try to initialize Supabase with default rooms
-          try {
-            const defaultRows = roomsToRows(migratedRooms);
-            const { error: upsertError } = await supabase.from('roomstatus_rooms').upsert(defaultRows, { onConflict: 'room_number' });
-            if (upsertError) {
-              console.error("❌ Error initializing Supabase:", upsertError);
-            } else {
-              console.log("✅ Initialized Supabase with default rooms");
-            }
-          } catch (initError) {
-            console.error("❌ Error initializing Supabase:", initError);
-          }
         } else if (rows && rows.length > 0) {
           // Supabase has data, use it
           const roomsArray = rowsToRooms(rows);
@@ -1331,8 +1375,15 @@ const Dashboard = () => {
       // Expected Departure PDF = yellow (will_depart_today)
       // After Expected Departure PDF upload, ALWAYS assign gray-200 (long_stay) to long-stay rooms: 503, 505, 608
       // Calculate updated rooms first, then update state
+      // Closed rooms (ปิดห้อง) stay closed, even if they are in the PDF
       const longStayRooms = LONG_STAY_ROOMS;
-      const updatedRooms = rooms.map(r => {
+      const latestRooms = await fetchLatestRooms();
+      const closedRoomsInPDF = latestRooms
+        .filter(r => r.status === "closed" && roomsToUpdate.includes(String(r.number)))
+        .map(r => String(r.number));
+      const updatedRooms = latestRooms.map(r => {
+        if (r.status === "closed") return r;
+
         // Convert to string for comparison
         const roomNumStr = String(r.number);
         const isInPDF = roomsToUpdate.some(pdfRoom => String(pdfRoom) === roomNumStr);
@@ -1388,12 +1439,12 @@ const Dashboard = () => {
 
       // Count how many rooms actually changed status (before setRooms updates state)
       const changedRooms = updatedRooms.filter((r) => {
-        const originalRoom = rooms.find(or => String(or.number) === String(r.number));
+        const originalRoom = latestRooms.find(or => String(or.number) === String(r.number));
         return originalRoom && originalRoom.status !== r.status;
       });
       
       console.log(`📊 PDF Upload Summary: ${changedRooms.length} rooms changed status`);
-      console.log(`   Changed rooms:`, changedRooms.map(r => `${r.number}: ${rooms.find(or => String(or.number) === String(r.number))?.status} → ${r.status}`));
+      console.log(`   Changed rooms:`, changedRooms.map(r => `${r.number}: ${latestRooms.find(or => String(or.number) === String(r.number))?.status} → ${r.status}`));
 
       // Store room count from PDF (column 1 count)
       if (type === "departure") {
@@ -1558,7 +1609,10 @@ const Dashboard = () => {
 
       // Show success toast with count
       const statusText = type === "departure" ? "จะออกวันนี้" : "พักต่อ";
-      alert(`${roomsToUpdate.length} ห้องถูกอัปเดตเป็นสถานะ ${statusText}`);
+      const closedText = closedRoomsInPDF.length > 0
+        ? `\n\nห้องที่ปิดอยู่แต่มีในรายงาน: ${closedRoomsInPDF.join(", ")}\nสถานะยังเป็น "ปิดห้อง" กรุณาตรวจสอบ`
+        : "";
+      alert(`${roomsToUpdate.length - closedRoomsInPDF.length} ห้องถูกอัปเดตเป็นสถานะ ${statusText}${closedText}`);
       
       // Reset file input so the same file can be uploaded again
       if (type === "inhouse" && inhouseFileInputRef.current) {
@@ -1729,8 +1783,11 @@ const Dashboard = () => {
   const handleCalculateUnoccupied3d = async () => {
     try {
       // Compute intersection: unoccupied_rooms_3d = intersection(unoccupied_rooms_d_0, unoccupied_rooms_d_1, unoccupied_rooms_d_2)
+      // Closed rooms (ปิดห้อง) are left out: they stay closed
+      const latestRooms = await fetchLatestRooms();
+      const closedRooms = latestRooms.filter(r => r.status === "closed").map(r => String(r.number));
       const unoccupied3d = unoccupiedRoomsD0.filter(roomNum => 
-        unoccupiedRoomsD1.includes(roomNum) && unoccupiedRoomsD2.includes(roomNum)
+        unoccupiedRoomsD1.includes(roomNum) && unoccupiedRoomsD2.includes(roomNum) && !closedRooms.includes(roomNum)
       );
       
       console.log(`📊 Computing intersection:`);
@@ -1740,7 +1797,7 @@ const Dashboard = () => {
       console.log(`   Intersection: ${unoccupied3d.length} rooms`);
       
       // Change room status of unoccupied_rooms_3d to purple (unoccupied_3d)
-      const updatedRooms = rooms.map(r => {
+      const updatedRooms = latestRooms.map(r => {
         const roomNumStr = String(r.number);
         if (unoccupied3d.includes(roomNumStr)) {
           return { ...r, status: "unoccupied_3d" };
@@ -1868,7 +1925,12 @@ const Dashboard = () => {
       // - Delete nicknames/usernames on every room card regardless of status
       // - Do NOT delete remark box info
       // - Monthly-stay rooms (LONG_STAY_ROOMS) stay gray (long_stay), as the confirm text says
-      const clearedRooms = rooms.map(r => {
+      // - Closed rooms (ปิดห้อง) stay closed; only their nickname and red border are cleared
+      const latestRooms = await fetchLatestRooms();
+      const clearedRooms = latestRooms.map(r => {
+        if (r.status === "closed") {
+          return { ...r, maid: "", cleanedToday: false, border: "black" };
+        }
         if (LONG_STAY_ROOMS.includes(String(r.number))) {
           const kept = {
             ...r,
@@ -1925,6 +1987,12 @@ const Dashboard = () => {
 
       // Write rooms to Supabase immediately for real-time sync
       await updateSupabaseImmediately(clearedRooms);
+      // The bulk update skips closed rooms, so clear their nickname and border here
+      const { error: closedError } = await supabase
+        .from('roomstatus_rooms')
+        .update({ maid: "", cleaned_today: false, border: "black" })
+        .eq('status', 'closed');
+      if (closedError) throw closedError;
       console.log("✅ Clear rooms data synced to Supabase");
       console.log(`Cleared ${clearedRooms.filter(r => r.status === "vacant").length} rooms to vacant; kept ${clearedRooms.filter(r => r.status === "long_stay").length} monthly rooms gray`);
 
@@ -2022,7 +2090,7 @@ const Dashboard = () => {
             </h2>
             <p className="text-sm text-[#63738A] mb-6 text-center">
               คุณแน่ใจหรือไม่ว่าต้องการลบข้อมูลทั้งหมด?<br />
-              การกระทำนี้จะรีเซ็ตสถานะห้องทั้งหมด (ยกเว้นห้องรายเดือน) เป็น "ว่าง"<br />
+              การกระทำนี้จะรีเซ็ตสถานะห้องทั้งหมด (ยกเว้นห้องรายเดือนและห้องที่ปิดอยู่) เป็น "ว่าง"<br />
               และลบข้อมูลการส่งห้องของแม่บ้าน
             </p>
             <p className="text-xs text-[#63738A] mb-6 text-center italic">
